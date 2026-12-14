@@ -94,7 +94,11 @@ class PuffcoBLE:
         self.debug_print(f"Connecting to {device.name} ({device.address})")
         client = BleakClient(device)
 
-        if not await client.connect():
+        # Current bleak connect() returns None on success (older
+        # versions returned True); check is_connected instead of
+        # truthiness, which treated every successful connect as failed.
+        await client.connect()
+        if not client.is_connected:
             raise ConnectionError("Failed to connect to device")
 
         self.client = client
@@ -158,7 +162,7 @@ class PuffcoBLE:
             self.lorax_sequence += 1
             header = struct.pack("<HB", seq, opcode)
             msg = header + body
-            self.debug_print(f"\u2192 seq {seq:04X} {log_msg}")
+            self.debug_print(f"-> seq {seq:04X} {log_msg}")
             await self._ensure_notify()
             fut = asyncio.get_running_loop().create_future()
             self._pending[seq] = fut
@@ -171,7 +175,7 @@ class PuffcoBLE:
             if exact_reply_len and len(reply) != max_reply_len:
                 raise Exception(
                     f"Reply length {len(reply)} != expected {max_reply_len}")
-            self.debug_print(f"\u2190 seq {seq:04X} reply ({len(reply)} bytes)")
+            self.debug_print(f"<- seq {seq:04X} reply ({len(reply)} bytes)")
             return reply
 
     async def read(
@@ -391,7 +395,9 @@ class PuffcoBLE:
         return BatteryChargeState(int(data[0]))
 
     async def get_battery_level(self) -> int:
-        return int(await self.read("/p/bat/cap", 0, 4, "float32"))
+        # /p/bat/cap is capacity in mAh (5883 on Peak Pro), not percent;
+        # state of charge is /p/bat/soc.
+        return int(await self.read("/p/bat/soc", 0, 4, "float32"))
 
     async def get_operating_state(self) -> OperatingState:
         data = await self.read_short("/p/app/stat/id", 0, 1)
@@ -404,7 +410,9 @@ class PuffcoBLE:
         return int(await self.read("/p/app/info/dpd", 0, 12, "float32"))
 
     async def get_total_dabs(self) -> int:
-        return int(await self.read("/p/app/info/dtot", 0, 4, "float32"))
+        # /p/app/info/dtot returns device status 2 (no such path) on Peak;
+        # lifetime cycles live at /p/app/odom/0/nc, float32.
+        return int(await self.read("/p/app/odom/0/nc", 0, 4, "float32"))
 
     async def send_mode_command(self, command: ModeCommands) -> None:
         await self.write_short("/p/app/mc", 0, 0, bytes([command]))
