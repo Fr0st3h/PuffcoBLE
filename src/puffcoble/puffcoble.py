@@ -56,23 +56,33 @@ class PuffcoBLE:
         self.logger = Tamga()
         self.lorax_sequence = 0
         self.client: Optional[BleakClient] = None
+        self._pending: dict[int, asyncio.Future] = {}
+        self._notify_started = False
+        self._command_lock = asyncio.Lock()
 
     def debug_print(self, message: str) -> None:
         if self.debug:
             self.logger.debug(message)
 
     async def search_for_device(self) -> Optional[BLEDevice]:
-        if not self.device_mac and not self.device_name:
-            raise ValueError("Either device_name or device_mac is required")
+        # Name/MAC optional: with neither, first Puffco (company ID
+        # 3075) device wins.
 
         self.debug_print("Scanning for devices...")
-        devices = await BleakScanner.discover()
+        # Peak Pro advertises nameless (no LORAX UUID either); it does
+        # advertise Puffco's manufacturer company ID 3075. Return
+        # advertisement data so we can match on that when name/MAC miss.
+        found = await BleakScanner.discover(return_adv=True)
 
-        for device in devices:
+        for device, adv in found.values():
             if self.device_name and self.device_name in (device.name or ""):
                 return device
             if self.device_mac and self.device_mac.lower() == (device.address or "").lower():
                 return device
+        if not self.device_name and not self.device_mac:
+            for device, adv in found.values():
+                if 3075 in (adv.manufacturer_data or {}):
+                    return device
 
         return None
 
@@ -88,6 +98,8 @@ class PuffcoBLE:
             raise ConnectionError("Failed to connect to device")
 
         self.client = client
+        self._notify_started = False
+        self._pending.clear()
         await self.trigger_bonding()
         await self.auth_device()
         return client
@@ -95,13 +107,36 @@ class PuffcoBLE:
     async def disconnect(self) -> None:
         if self.client and self.client.is_connected:
             await self.client.disconnect()
-            self.debug_print("Disconnected from device")
+        self._notify_started = False
+        for fut in self._pending.values():
+            if not fut.done():
+                fut.set_exception(ConnectionError("disconnected"))
+        self._pending.clear()
+        self.debug_print("Disconnected from device")
 
     async def trigger_bonding(self) -> bool:
         if not self.client:
             raise RuntimeError("Client not connected")
         await self.client.read_gatt_char(LoraxService.VERSION_CHAR)
         return True
+
+    def _on_reply(self, _characteristic, data: bytes) -> None:
+        if len(data) < 3:
+            return
+        seq = struct.unpack_from("<H", data)[0]
+        status = data[2]
+        fut = self._pending.pop(seq, None)
+        if fut is None or fut.done():
+            return
+        if status != 0:
+            fut.set_exception(RuntimeError(f"device status {status}"))
+        else:
+            fut.set_result(bytes(data[3:]))
+
+    async def _ensure_notify(self) -> None:
+        if not self._notify_started:
+            await self.client.start_notify(LoraxService.REPLY_CHAR, self._on_reply)
+            self._notify_started = True
 
     async def run_command(
         self,
@@ -115,37 +150,29 @@ class PuffcoBLE:
         if not self.client:
             raise RuntimeError("Client not connected")
 
-        seq = self.lorax_sequence & 0xFFFF
-        self.lorax_sequence += 1
-
-        header = struct.pack("<HB", seq, opcode)
-        msg = header + body
-        self.debug_print(f"→ seq {seq:04X} {log_msg}")
-
-        fut = asyncio.get_event_loop().create_future()
-
-        def handler(_characteristic, data: bytes):
-            reply_seq = struct.unpack_from("<H", data)[0]
-            if reply_seq != seq:
-                return
-
-            payload = data[3:]
-            if exact_reply_len and len(payload) != max_reply_len:
-                fut.set_exception(
-                    Exception(f"Reply length {len(payload)} != expected {max_reply_len}")
-                )
-            else:
-                fut.set_result(payload)
-
-        await self.client.start_notify(LoraxService.REPLY_CHAR, handler)
-        await self.client.write_gatt_char(LoraxService.COMMAND_CHAR, msg, response=False)
-
-        try:
-            reply = await asyncio.wait_for(fut, timeout=timeout)
-            self.debug_print(f"← seq {seq:04X} reply ({len(reply)} bytes)")
+        # Serialize commands and keep one persistent reply notify:
+        # start/stop notify per command is racy and toggling notify
+        # disconnects some Peak firmware.
+        async with self._command_lock:
+            seq = self.lorax_sequence & 0xFFFF
+            self.lorax_sequence += 1
+            header = struct.pack("<HB", seq, opcode)
+            msg = header + body
+            self.debug_print(f"\u2192 seq {seq:04X} {log_msg}")
+            await self._ensure_notify()
+            fut = asyncio.get_running_loop().create_future()
+            self._pending[seq] = fut
+            try:
+                await self.client.write_gatt_char(
+                    LoraxService.COMMAND_CHAR, msg, response=False)
+                reply = await asyncio.wait_for(fut, timeout=timeout)
+            finally:
+                self._pending.pop(seq, None)
+            if exact_reply_len and len(reply) != max_reply_len:
+                raise Exception(
+                    f"Reply length {len(reply)} != expected {max_reply_len}")
+            self.debug_print(f"\u2190 seq {seq:04X} reply ({len(reply)} bytes)")
             return reply
-        finally:
-            await self.client.stop_notify(LoraxService.REPLY_CHAR)
 
     async def read(
         self,
@@ -351,8 +378,9 @@ class PuffcoBLE:
         data = await self.read("/p/sys/fw/bver", 0, 12, "uint8")
         return PuffcoUtils.revision_number_to_string(data[0])
 
-    async def get_uptime(self) -> list[int]:
-        return list(await self.read_short("/p/sys/uptm", 0, 125))
+    async def get_uptime(self) -> float:
+        # /p/sys/uptm is float32 seconds on Peak Pro.
+        return float(await self.read("/p/sys/uptm", 0, 4, "float32"))
     
     async def get_chamber_type(self) -> ChamberType:
         data = await self.read_short("/p/htr/chmt", 0, 1)
@@ -376,7 +404,7 @@ class PuffcoBLE:
         return int(await self.read("/p/app/info/dpd", 0, 12, "float32"))
 
     async def get_total_dabs(self) -> int:
-        return int(await self.read("/p/app/info/dtot", 0, 4, "uint32"))
+        return int(await self.read("/p/app/info/dtot", 0, 4, "float32"))
 
     async def send_mode_command(self, command: ModeCommands) -> None:
         await self.write_short("/p/app/mc", 0, 0, bytes([command]))

@@ -106,6 +106,10 @@ class ChamberType(IntEnum):
     CLASSIC = 1
     XL = 2
     THREE_D = 3
+    # Community-reported variants; without these, get_chamber_type()
+    # raises ValueError on chambers reporting 4 or 5.
+    XL_V2 = 4
+    THREE_D_V2 = 5
 
 class AnimationCode(IntEnum):
     PRESERVE = 0
